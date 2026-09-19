@@ -8,20 +8,23 @@
 #include <Keypad.h>
 
 // --- Hardware Configuration ---
-constexpr uint8_t MATRIX_ROWS = 5;
-constexpr uint8_t MATRIX_COLS = 4;
+constexpr uint8_t MATRIX_ROWS = 3; // 5
+constexpr uint8_t MATRIX_COLS = 2; // 4
 
 // Physical pin assignments
-constexpr uint8_t ROW_PINS[MATRIX_ROWS] = {6, 5, 4, 3, 2};
-constexpr uint8_t COL_PINS[MATRIX_COLS] = {10, 9, 8, 7};
+constexpr uint8_t ROW_PINS[MATRIX_ROWS] = {5, 7, 9}; //{6, 5, 4, 3, 2}; go into 1 on board
+constexpr uint8_t COL_PINS[MATRIX_COLS] = {11, 12}; //{10, 9, 8, 7}; go into 2 on board
 
 // --- Keymap Definition ---
 char KEY_MAP[MATRIX_ROWS][MATRIX_COLS] = {
-  {'C', 'P', 'K', 'E'},
-  {'9', '6', '3', 'R'},
-  {'8', '5', '2', 'E'}, 
-  {'7', '4', '1', 'N'},
-  {'+', '-', '0', 'V'}
+  {'R', '3'},
+  {'V', '5'},
+  {'E', '5'}
+//  {'C', 'P', 'K', 'E'},
+//  {'9', '6', '3', 'R'},
+//  {'8', '5', '2', 'E'}, 
+//  {'7', '4', '1', 'N'},
+//  {'+', '-', '0', 'V'}
 };
 
 Keypad dsky_keypad = Keypad(makeKeymap(KEY_MAP), ROW_PINS, COL_PINS, MATRIX_ROWS, MATRIX_COLS);
