@@ -69,7 +69,10 @@ def main() -> int:
         "--port", default="/dev/serial0",
         help="GPIO UART device for the temperature Arduino (default: /dev/serial0)"
     )
-    parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate (default: 115200)")
+    parser.add_argument(
+        "--baud", type=int, default=9600,
+        help="Serial baud rate (default: 9600, matching the receiving Arduino's SoftwareSerial link)"
+    )
     parser.add_argument(
         "--interval", type=float, default=900.0,
         help="Seconds between weather polls (default: 900 = 15 minutes)"
