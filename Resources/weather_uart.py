@@ -17,7 +17,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import serial
 
@@ -28,6 +30,24 @@ logging.basicConfig(
 )
 
 WEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
+
+# The receiving Arduino has no RTC and no timezone awareness (see
+# Weather_Receiver_Pro_Micro.ino's setTime() call) - whatever epoch it's given is what it
+# reports back via hour()/minute()/etc. Central is hardcoded here since that's where the
+# hardware lives; ZoneInfo (not a fixed UTC offset) is used so CST/CDT switch automatically.
+DISPLAY_TZ = ZoneInfo("America/Chicago")
+
+
+def central_wall_clock_epoch() -> int:
+    """Returns a fake "UTC" epoch whose value decodes to the current Central wall-clock time.
+
+    The Arduino's clock library has no timezone support, so instead of sending a true UTC
+    epoch, this encodes the already-converted Central local time as if it were UTC - the
+    Arduino ends up displaying the correct local time without knowing it's not really UTC.
+    """
+    central_now = datetime.now(timezone.utc).astimezone(DISPLAY_TZ)
+    fake_utc = central_now.replace(tzinfo=timezone.utc)
+    return int(fake_utc.timestamp())
 
 
 def fetch_temperature(api_key: str, lat: float, lon: float, timeout: float) -> Optional[Tuple[float, float]]:
@@ -97,10 +117,12 @@ def main() -> int:
             if not args.dry_run and not ser:
                 ser = open_serial(args.port, args.baud)
 
+            current_timestamp = central_wall_clock_epoch()
+
             result = fetch_temperature(args.api_key, args.lat, args.lon, args.timeout)
             if result:
                 fahrenheit, celsius = result
-                line = f"{fahrenheit:.1f},{celsius:.1f}\n"
+                line = f"{fahrenheit:.1f},{celsius:.1f},{current_timestamp}\n"
                 if args.dry_run:
                     logging.info("Dry run - would send: %s", line.strip())
                 elif ser:
