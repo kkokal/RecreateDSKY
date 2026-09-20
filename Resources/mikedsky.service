@@ -1,0 +1,16 @@
+[Unit]
+Description=mikeDSKY Arduino to yaAGC Bridge Service
+After=network.target yaagc.service
+Requires=yaagc.service
+
+[Service]
+Type=simple
+User=agcpi
+WorkingDirectory=/home/agcpi/scripts
+ExecStart=/usr/bin/python3 /home/agcpi/scripts/mikeDSKY.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+

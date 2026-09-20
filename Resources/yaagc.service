@@ -1,0 +1,14 @@
+[Unit]
+Description=Virtual AGC Apollo Flight Computer
+After=network.target
+
+[Service]
+Type=simple
+User=agcpi
+WorkingDirectory=/home/agcpi/virtualagc/yaAGC
+ExecStart=/home/agcpi/virtualagc/yaAGC/yaAGC --no-result --core=../LMY99R0/LMY99R0.bin
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+
