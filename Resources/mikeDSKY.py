@@ -94,6 +94,8 @@ class DSKYRouter:
         # Hardware interrupt timing
         self.reset_down_time = 0.0
         self.reset_is_active = False
+        self.entr_down_time = 0.0
+        self.entr_is_active = False
 
         # yaAGC State Variables
         self.lamp_statuses = {k: {"isLit": False} for k in [
@@ -333,8 +335,14 @@ class DSKYRouter:
                         f"{MASTER_KEY_MAP['R']}_U".encode("ascii"), 
                         (self.args.key_host, self.args.key_port)
                     )
-                self.reset_is_active = False 
+                self.reset_is_active = False
                 self.toggle_mode()
+
+            # Hardware Interrupt for Custom Mode Trigger
+            if self.entr_is_active and (now - self.entr_down_time >= 4.0):
+                self.entr_is_active = False
+                logging.info("=== CUSTOM MODE TRIGGERED ===")
+                self.panel_ser.write(b"XXX")
 
             # Global Flasher Clock (yaAGC)
             if now - self.last_flash >= 0.6:
@@ -395,6 +403,13 @@ class DSKYRouter:
                                 self.reset_is_active = True
                             elif state == 'U':
                                 self.reset_is_active = False
+
+                        if char == 'E':
+                            if state == 'D':
+                                self.entr_down_time = time.time()
+                                self.entr_is_active = True
+                            elif state == 'U':
+                                self.entr_is_active = False
 
                         if self.current_mode == 'NASSP':
                             label = MASTER_KEY_MAP.get(char, char)
