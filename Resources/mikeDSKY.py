@@ -94,6 +94,8 @@ class DSKYRouter:
         # Hardware interrupt timing
         self.reset_down_time = 0.0
         self.reset_is_active = False
+        self.entr_down_time = 0.0
+        self.entr_is_active = False
 
         # yaAGC State Variables
         self.lamp_statuses = {k: {"isLit": False} for k in [
@@ -112,7 +114,19 @@ class DSKYRouter:
         self.flash_state = True
         self.last_flash = time.time()
 
-    def toggle_mode(self) -> None:
+    def toggle_custom(self) -> None:
+        if self.current_mode == "CUSTOM":
+            self.current_mode = "YAAGC"
+            logging.info("=== SWITCHED MODE TO: yaAGC (LOCAL) ===")
+            logging.info("[" + self.last_agc_frame.decode("utf-8") + "]")
+            self.panel_ser.write(b"XXX")
+            self.panel_ser.write(self.last_agc_frame) 
+        else:
+            self.current_mode = "CUSTOM"
+            logging.info("=== SWITCHED MODE TO: CUSTOM ===")
+            self.panel_ser.write(b"XXX")
+
+    def toggle_nassp(self) -> None:
         """Toggles active network route between local yaAGC and remote NASSP."""
         if self.current_mode == "NASSP":
             self.current_mode = "YAAGC"
@@ -333,8 +347,13 @@ class DSKYRouter:
                         f"{MASTER_KEY_MAP['R']}_U".encode("ascii"), 
                         (self.args.key_host, self.args.key_port)
                     )
-                self.reset_is_active = False 
-                self.toggle_mode()
+                self.reset_is_active = False
+                self.toggle_nassp()
+
+            # Hardware Interrupt for Custom Mode Trigger
+            if self.entr_is_active and (now - self.entr_down_time >= 3.0):
+                self.entr_is_active = False
+                self.toggle_custom()
 
             # Global Flasher Clock (yaAGC)
             if now - self.last_flash >= 0.6:
@@ -396,14 +415,21 @@ class DSKYRouter:
                             elif state == 'U':
                                 self.reset_is_active = False
 
+                        if char == 'E':
+                            if state == 'D':
+                                self.entr_down_time = time.time()
+                                self.entr_is_active = True
+                            elif state == 'U':
+                                self.entr_is_active = False
+
                         if self.current_mode == 'NASSP':
                             label = MASTER_KEY_MAP.get(char, char)
                             out_msg = f"{label}_{state}"
                             self.key_sock.sendto(out_msg.encode("ascii"), (self.args.key_host, self.args.key_port))
                             
-                        elif self.current_mode == 'YAAGC':
+                        elif self.current_mode == 'YAAGC' or self.current_mode == 'CUSTOM':
                             self.send_to_agc(char, state)
-
+                        logging.info("[%c_%c]", char, state)
 
 if __name__ == "__main__":
     cli_parser = argparse.ArgumentParser(description="Master Router for yaAGC and NASSP")
