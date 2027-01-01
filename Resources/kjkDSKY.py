@@ -1,22 +1,34 @@
 #!/usr/bin/env python3
 """
-mikeDSKY.py
+kjkDSKY.py
 
 Universal Routing Hub for Custom Apollo DSKY Hardware.
 Provides seamless hardware-level switching between yaAGC (Local) and NASSP (PC).
+Also has a custom mode showing the date, time and outdoor temperature. It uses the same
+38-byte display frame as the other modes, so the Display Arduino needs no knowledge of modes.
+
+Based on mikeDSKY.py from the RecreateDSKY project.
 """
 
 import argparse
+import http.client
+import os
 import socket
 import select
 import json
+import threading
 import time
+import random
 import re
 import serial
 import serial.tools.list_ports
 import sys
 import logging
+import urllib.parse
+import urllib.request
+from datetime import datetime
 from typing import Optional, Tuple, Dict, Any
+from zoneinfo import ZoneInfo
 
 # Logging Configuration
 logging.basicConfig(
@@ -39,6 +51,15 @@ AGC_KEY_CODES = {
     'C': 0o36, 'K': 0o31, 'E': 0o34
 }
 
+WEATHER_URL = "https://api.openweathermap.org/data/2.5/weather"
+WEATHER_RETRY_SECONDS = 30.0  # after a failed poll, e.g. when the network isn't up yet at boot
+
+# Timezone for the custom mode clock
+DISPLAY_TZ = ZoneInfo("America/Chicago")
+
+CUSTOM_HOLD_SECONDS = 3.0
+COMP_ACTY_FLICKER_MEAN_SECONDS = 6.0  # average gap between custom mode COMP ACTY flickers
+
 def find_arduino(identity: str, name: str) -> Optional[serial.Serial]:
     """Scans active USB/ACM ports for a specific Arduino handshake identifier."""
     logging.info("Scanning USB ports for %s...", name)
@@ -57,11 +78,63 @@ def find_arduino(identity: str, name: str) -> Optional[serial.Serial]:
                 pass
     return None
 
+def fetch_temperature(api_key: str, lat: float, lon: float, timeout: float) -> Optional[Tuple[float, float]]:
+    """Queries OpenWeatherMap and returns (fahrenheit, celsius), or None on any failure."""
+    params = urllib.parse.urlencode({
+        "lat": lat, "lon": lon, "appid": api_key, "units": "metric"
+    })
+    try:
+        with urllib.request.urlopen(f"{WEATHER_URL}?{params}", timeout=timeout) as resp:
+            data = json.load(resp)
+        celsius = float(data["main"]["temp"])
+    except (OSError, http.client.HTTPException) as exc:  # OSError covers URLError and timeouts
+        logging.error("Weather API request failed: %s", exc)
+        return None
+    except (KeyError, TypeError, ValueError) as exc:  # ValueError covers JSONDecodeError
+        logging.error("Weather API response malformed: %s", exc)
+        return None
+    return celsius * 9 / 5 + 32, celsius
+
+class WeatherFeed(threading.Thread):
+    """Keeps the latest outdoor temperature in `reading`, for DSKYRouter to display.
+
+    Runs in its own thread so a slow weather request can't hold up keys or the display.
+    `reading` is replaced as a whole, never modified, so it is safe to read from another thread.
+    """
+
+    def __init__(self, args: argparse.Namespace):
+        super().__init__(name="weather", daemon=True)
+        self.args = args
+        self.reading: Optional[Tuple[float, float]] = None  # (fahrenheit, celsius)
+
+    def run(self) -> None:
+        logging.info("Starting weather feed: polling every %.0fs", self.args.weather_interval)
+        while True:
+            try:
+                reading = fetch_temperature(self.args.weather_api_key, self.args.weather_lat,
+                                            self.args.weather_lon, self.args.weather_timeout)
+            except Exception:
+                # An uncaught error would silently end the feed while the router kept running
+                logging.exception("Weather feed error")
+                reading = None
+
+            if reading:
+                self.reading = reading
+                logging.info("Weather: %.1f F, %.1f C", *reading)
+                time.sleep(self.args.weather_interval)
+            else:
+                time.sleep(min(WEATHER_RETRY_SECONDS, self.args.weather_interval))
+
+def format_temperature(value: Optional[float]) -> str:
+    """Formats a temperature as a 6-character register in tenths, e.g. 70.3 -> "+00703"."""
+    return " " * 6 if value is None else f"{round(value * 10):+06d}"
+
 class DSKYRouter:
     """Main application class managing state, routing, and hardware abstraction."""
     
-    def __init__(self, args: argparse.Namespace):
+    def __init__(self, args: argparse.Namespace, weather: Optional[WeatherFeed] = None):
         self.args = args
+        self.weather = weather
         self.current_mode = "YAAGC"
         
         # Hardware setup
@@ -90,6 +163,11 @@ class DSKYRouter:
         # Frame State
         self.last_nassp_frame = bytearray(b'0' * 38)
         self.last_agc_frame = bytearray(b'0' * 38)
+        self.last_custom_frame = b""
+        
+        # Custom mode COMP ACTY flicker timing
+        self.flicker_on_at = 0.0
+        self.flicker_off_at = 0.0
         
         # Hardware interrupt timing
         self.reset_down_time = 0.0
@@ -119,12 +197,13 @@ class DSKYRouter:
             self.current_mode = "YAAGC"
             logging.info("=== SWITCHED MODE TO: yaAGC (LOCAL) ===")
             logging.info("[" + self.last_agc_frame.decode("utf-8") + "]")
-            self.panel_ser.write(b"XXX")
             self.panel_ser.write(self.last_agc_frame) 
         else:
             self.current_mode = "CUSTOM"
             logging.info("=== SWITCHED MODE TO: CUSTOM ===")
-            self.panel_ser.write(b"XXX")
+            self.last_custom_frame = b""  # force a redraw
+            self.schedule_flicker(time.time())
+            self.update_custom_display()
 
     def toggle_nassp(self) -> None:
         """Toggles active network route between local yaAGC and remote NASSP."""
@@ -136,6 +215,36 @@ class DSKYRouter:
             self.current_mode = "NASSP"
             logging.info("=== SWITCHED MODE TO: NASSP (PC) ===")
             self.panel_ser.write(self.last_nassp_frame) 
+
+    # ---------------------------------------------------------
+    # Custom Mode Logic
+    # ---------------------------------------------------------
+    def schedule_flicker(self, now: float) -> None:
+        """Picks a random time and length for the next COMP ACTY flicker."""
+        self.flicker_on_at = now + random.expovariate(1 / COMP_ACTY_FLICKER_MEAN_SECONDS)
+        self.flicker_off_at = self.flicker_on_at + random.uniform(0.05, 0.3)
+
+    def update_custom_display(self) -> None:
+        """Sends the custom mode frame if it has changed.
+
+        PROG = 88, VERB = month, NOUN = day, R1 = deg F, R2 = deg C, R3 = 0HHMM.
+        """
+        now = time.time()
+        if now >= self.flicker_off_at:
+            self.schedule_flicker(now)
+        comp_acty = "1" if now >= self.flicker_on_at else "0"
+
+        fahrenheit, celsius = (self.weather and self.weather.reading) or (None, None)
+        local = datetime.fromtimestamp(now, DISPLAY_TZ)
+        frame = (
+            "0" * 13 + comp_acty + "88" + local.strftime("%m%d")
+            + format_temperature(fahrenheit) + format_temperature(celsius)
+            + local.strftime(" 0%H%M")
+        ).encode("ascii")
+
+        if frame != self.last_custom_frame:
+            self.last_custom_frame = frame
+            self.panel_ser.write(frame)
 
     # ---------------------------------------------------------
     # yaAGC Logic
@@ -351,7 +460,7 @@ class DSKYRouter:
                 self.toggle_nassp()
 
             # Hardware Interrupt for Custom Mode Trigger
-            if self.entr_is_active and (now - self.entr_down_time >= 3.0):
+            if self.entr_is_active and (now - self.entr_down_time >= CUSTOM_HOLD_SECONDS):
                 self.entr_is_active = False
                 self.toggle_custom()
 
@@ -360,6 +469,9 @@ class DSKYRouter:
                 self.flash_state = not self.flash_state
                 self.last_flash = now
                 self.update_agc_lamps() 
+
+            if self.current_mode == "CUSTOM":
+                self.update_custom_display()
 
             ready, _, _ = select.select([self.nassp_sock, self.agc_sock, self.kbd_ser], [], [], 0.05)
             
@@ -415,11 +527,14 @@ class DSKYRouter:
                             elif state == 'U':
                                 self.reset_is_active = False
 
+                        entr_tapped = False
                         if char == 'E':
                             if state == 'D':
                                 self.entr_down_time = time.time()
                                 self.entr_is_active = True
                             elif state == 'U':
+                                # Still active means it was released before the hold triggered
+                                entr_tapped = self.entr_is_active
                                 self.entr_is_active = False
 
                         if self.current_mode == 'NASSP':
@@ -427,7 +542,17 @@ class DSKYRouter:
                             out_msg = f"{label}_{state}"
                             self.key_sock.sendto(out_msg.encode("ascii"), (self.args.key_host, self.args.key_port))
                             
-                        elif self.current_mode == 'YAAGC' or self.current_mode == 'CUSTOM':
+                        elif self.current_mode == 'YAAGC':
+                            if char == 'E':
+                                # Sent on release, so that holding ENTR for custom mode never reaches the AGC
+                                if entr_tapped:
+                                    self.send_to_agc('E', 'D')
+                            else:
+                                self.send_to_agc(char, state)
+
+                        elif char == 'P' and state == 'U':
+                            # Custom mode blocks keys, except this: if PRO was held while switching
+                            # modes, the AGC must still see it released
                             self.send_to_agc(char, state)
                         logging.info("[%c_%c]", char, state)
 
@@ -439,9 +564,28 @@ if __name__ == "__main__":
     cli_parser.add_argument("--agc-host", default="localhost", help="Host address of yaAGC")
     cli_parser.add_argument("--agc-port", type=int, default=19697, help="Port for yaAGC")
     
+    # The key and location default to environment variables, set from weather.env by systemd
+    cli_parser.add_argument("--weather-api-key", default=os.environ.get("WEATHER_API_KEY") or None,
+                            help="OpenWeatherMap API key (default: $WEATHER_API_KEY)")
+    cli_parser.add_argument("--weather-lat", type=float, default=os.environ.get("WEATHER_LAT") or None,
+                            help="Latitude for the weather lookup (default: $WEATHER_LAT)")
+    cli_parser.add_argument("--weather-lon", type=float, default=os.environ.get("WEATHER_LON") or None,
+                            help="Longitude for the weather lookup (default: $WEATHER_LON)")
+    cli_parser.add_argument("--weather-interval", type=float, default=300.0, help="Seconds between weather polls")
+    cli_parser.add_argument("--weather-timeout", type=float, default=10.0, help="Weather request timeout in seconds")
+    
     parsed_args = cli_parser.parse_args()
     
-    router = DSKYRouter(parsed_args)
+    weather_feed = None
+    if parsed_args.weather_api_key and parsed_args.weather_lat is not None and parsed_args.weather_lon is not None:
+        weather_feed = WeatherFeed(parsed_args)
+    else:
+        logging.warning("Weather feed disabled: API key, latitude or longitude not set")
+
+    router = DSKYRouter(parsed_args, weather_feed)
+    if weather_feed:
+        weather_feed.start()
+
     try:
         router.run()
     except KeyboardInterrupt:

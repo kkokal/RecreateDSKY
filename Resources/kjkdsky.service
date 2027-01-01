@@ -1,0 +1,18 @@
+[Unit]
+Description=kjkDSKY Arduino to yaAGC Bridge Service
+After=network.target yaagc.service
+Requires=yaagc.service
+
+[Service]
+Type=simple
+User=agcpi
+WorkingDirectory=/home/agcpi/scripts
+# Optional (leading "-"): without it the DSKY still runs, with the weather feed disabled
+EnvironmentFile=-/home/agcpi/scripts/weather.env
+ExecStart=/usr/bin/python3 /home/agcpi/scripts/kjkDSKY.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+

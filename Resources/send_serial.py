@@ -4,7 +4,7 @@ send_serial.py
 
 Standalone debug utility for the DSKY Arduinos. Sends a single message over
 serial to the Display or Keyboard Arduino and prints back whatever it replies
-with, without needing mikeDSKY.py running or an Arduino IDE attached. Useful
+with, without needing kjkDSKY.py running or an Arduino IDE attached. Useful
 for exercising handlers like the Display Arduino's 't' self-test or the
 shared 'w'/'W' WHOAMI handshake directly from the Pi's command line.
 """
@@ -15,7 +15,7 @@ import time
 
 import serial
 
-from mikeDSKY import find_arduino
+from kjkDSKY import find_arduino
 
 IDENTITIES = {
     "display": "DSKY_DISPLAY",

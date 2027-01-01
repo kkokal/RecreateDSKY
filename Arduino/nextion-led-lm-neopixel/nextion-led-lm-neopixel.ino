@@ -2,22 +2,16 @@
  * @file Nextion_LED_Pro_Micro.ino
  * @brief DSKY Display and Annunciator Controller
  *
- * Receives telemetry payloads from the host system to drive 10 hardware LEDs
- * and a Nextion serial display. Memory allocation is strictly static.
+ * Receives fixed-size display frames over USB serial from kjkDSKY.py on the Pi, and uses them
+ * to drive 12 NeoPixel annunciators and a Nextion serial display. All display modes (AGC and
+ * custom) use the same frame, so this sketch has no knowledge of modes.
+ * Memory allocation is strictly static.
  */
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
-#include <SoftwareSerial.h>
-#include <TimeLib.h> 
 
 // --- Hardware Configuration ---
 #define NEXTION_SERIAL Serial1 // Hardware Serial 1 (D0=RX, D1=TX)
-
-#define WX_RX_PIN 10 // Serial for custom weather data feed from pi
-#define WX_TX_PIN 8 // don't actually connect this to pi - the 5v from arduino will fry the 3.3v Pi
-#define WX_BAUD 9600
-
-// #define TOGGLE_PIN 13 // switch for toggling between AGC mode and custom mode
 
 // LED indicator panel
 #define LED_PIN 9 // what pin is the Neopixel strip connected?
@@ -56,24 +50,22 @@ uint32_t LED_COLORS[] = {
 
 // --- Communication Constants ---
 constexpr size_t AGC_PAYLOAD_SIZE = 38;
-constexpr size_t AGC_BUFFER_SIZE = 40;
-constexpr size_t WX_BUFFER_SIZE = 32;
-
+constexpr unsigned long RX_TIMEOUT_MS = 100; // a partial frame older than this is discarded
 
 // --- Global State ---
-char agc_rx_buffer[AGC_BUFFER_SIZE];
-SoftwareSerial weatherSerial(WX_RX_PIN, WX_TX_PIN);
-char wx_rx_buffer[WX_BUFFER_SIZE];
-size_t wx_line_len = 0;
-float temp_f = 70.0f;
-float temp_c = -21.1f;
+char rx_buffer[AGC_PAYLOAD_SIZE];     // frame being received
+size_t rx_len = 0;
+bool rx_in_command = false;           // discarding the rest of a command such as "WHOAMI\n"
+unsigned long last_rx_ms = 0;
+char agc_rx_buffer[AGC_PAYLOAD_SIZE]; // last complete frame
 bool agc_payload_ready = false;
-bool agc_mode = true;
+bool have_frame = false;
+bool redraw_all = true;               // ignore the cached display state on the next update
 
 // --- Function Prototypes ---
 void initialize_hardware();
-void process_agc_input();
-void handle_handshake_and_test();
+void process_serial_input();
+void handle_command(char command);
 void execute_self_test();
 void update_led_states();
 void update_display_states();
@@ -83,26 +75,15 @@ char sanitize_display_char(char input);
 
 void setup() {
     initialize_hardware();
-    setTime(1789921250); // This is 9/20/2026, 16:20. This will get re-set to the correct time when we get the first message from the pi.
-    randomSeed(analogRead(A0));
 }
 
 void loop() {
-    handle_handshake_and_test();
-    process_agc_input();
-    process_custom_input();
+    process_serial_input();
 
-    // agc_mode = (digitalRead(TOGGLE_PIN) == HIGH);
-
-    if (agc_payload_ready && agc_mode) {
+    if (agc_payload_ready) {
         update_led_states();
         update_display_states();
         agc_payload_ready = false;
-    }
-
-    if (!agc_mode) {
-        uint32_t cur_time = now();
-        update_custom_display(temp_f, temp_c, cur_time);
     }
 }
 
@@ -135,132 +116,64 @@ void initialize_hardware() {
     led_strip.clear();
     led_strip.show();
 
-    // Check toggle switch for AGC mode or custom mode
-    // pinMode(TOGGLE_PIN, INPUT_PULLUP);
-    // agc_mode = digitalRead(TOGGLE_PIN);
-
     // Initialize Serial Interfaces
     Serial.begin(115200);       // USB Data Bus
     NEXTION_SERIAL.begin(9600); // Nextion TX/RX Bus
 
+    send_nextion_cmd("vn_blink_true.val=0"); // the Pi does the VERB/NOUN flashing, not the Nextion
     send_nextion_cmd("comp_acty.pic=2");
     Serial.println("DSKY Display Controller Ready. Type 't' for self-test.");
-
-    pinMode(WX_RX_PIN, INPUT);
-    pinMode(WX_TX_PIN, OUTPUT); // again, not used
-    weatherSerial.begin(WX_BAUD);
 }
 
 /**
- * @brief Polls incoming serial commands for diagnostic triggers or handshaking.
+ * @brief Runs a single-character command: self-test or WHOAMI handshake.
  */
-void handle_handshake_and_test() {
-    if (Serial.available() > 0) {
-        char peek_char = Serial.peek();
-
-        // Hardware Self-Test
-        if (peek_char == 't' || peek_char == 'T') {
-            while (Serial.available() > 0) {
-                Serial.read(); // Flush buffer
-            }
-            execute_self_test();
-        }
-        // WHOAMI Handshake Routine
-        else if (peek_char == 'W' || peek_char == 'w') {
-            while (Serial.available() > 0) {
-                Serial.read(); // Flush buffer
-            }
-            Serial.println("DSKY_DISPLAY");
-        }
-        // Custom Mode
-        else if (peek_char == 'x' || peek_char == 'X') {
-            while (Serial.available() > 0) {
-                Serial.read(); // Flush buffer
-            }
-            agc_mode = !agc_mode;
-            Serial.print("Switched mode to ");
-            Serial.println( agc_mode ? "AGC" : "Custom" );
-            if ( agc_mode ){
-                clear_display();
-            }
-        }
+void handle_command(char command) {
+    if (command == 't' || command == 'T') {
+        execute_self_test();
+    } else if (command == 'w' || command == 'W') {
+        Serial.println("DSKY_DISPLAY");
     }
 }
 
 /**
- * @brief Extracts fixed-size data payload from the serial buffer.
- */
-void process_agc_input() {
-    if (Serial.available() >= AGC_PAYLOAD_SIZE) {
-        Serial.readBytes(agc_rx_buffer, AGC_PAYLOAD_SIZE);
-        agc_payload_ready = true;
-
-        // Flush trailing data to prevent frame desynchronization
-        while (Serial.available() > 0) {
-            Serial.read();
-        }
-    } 
-}
-
-/**
- * @brief Buffers incoming bytes line-by-line and hands complete lines off for parsing.
- */
-void process_custom_input() {
-
-    // bool has_reading = false;
-
-    while (weatherSerial.available() > 0) {
-        char c = weatherSerial.read();
-
-        if (c == '\n') {
-            wx_rx_buffer[wx_line_len] = '\0';
-            float f_val, c_val;
-            uint32_t epoch_time = 0;
-            if (parse_weather_line(wx_rx_buffer, f_val, c_val, epoch_time)) {
-                temp_f = f_val;
-                temp_c = c_val;
-                setTime(epoch_time);
-                // has_reading = true;
-            }
-            wx_line_len = 0;
-        } else if (c != '\r') {
-            if (wx_line_len < WX_BUFFER_SIZE - 1) {
-                wx_rx_buffer[wx_line_len++] = c;
-            } else {
-                // Line too long for the buffer; drop it and resync on the next newline.
-                wx_line_len = 0;
-            }
-        }
-    }
-}
-
-/**
- * @brief Parses a "<fahrenheit>,<celsius>,<epochtime>" CSV line into its three fields.
+ * @brief Collects display frames and commands from USB serial.
  *
- * Uses atof() rather than sscanf("%f", ...): avr-libc's default sscanf build has no
- * floating-point support, so %f silently fails to match anything on AVR boards.
+ * Every frame starts with a lamp state ('0' or '1'); anything else there is a command. If
+ * several frames arrive while the display is being updated, only the newest one is kept.
  */
-bool parse_weather_line(const char* line, float &f_out, float &c_out, uint32_t &epoch_out) {
-    const char* comma1 = strchr(line, ',');
-    if (!comma1) {
-        return false;
+void process_serial_input() {
+    while (Serial.available() > 0) {
+        char c = Serial.read();
+        last_rx_ms = millis();
+
+        if (rx_len == 0 && c != '0' && c != '1') {
+            // Act on the first character of a command and ignore the rest of it
+            if (!rx_in_command) {
+                rx_in_command = true;
+                handle_command(c);
+            }
+            if (c == '\n') {
+                rx_in_command = false;
+            }
+            continue;
+        }
+
+        rx_in_command = false;
+        rx_buffer[rx_len++] = c;
+        if (rx_len == AGC_PAYLOAD_SIZE) {
+            memcpy(agc_rx_buffer, rx_buffer, AGC_PAYLOAD_SIZE);
+            rx_len = 0;
+            agc_payload_ready = true;
+            have_frame = true;
+        }
     }
-    const char* second = comma1 + 1;
-    const char* comma2 = strchr(second, ',');
-    if (!comma2) {
-        return false;
+
+    // Resynchronize after an incomplete frame or an unterminated command
+    if (millis() - last_rx_ms > RX_TIMEOUT_MS) {
+        rx_len = 0;
+        rx_in_command = false;
     }
-    const char* third = comma2 + 1;
-    bool first_numeric = isdigit(line[0]) || (line[0] == '-' && isdigit(line[1]));
-    bool second_numeric = isdigit(second[0]) || (second[0] == '-' && isdigit(second[1]));
-    bool third_numeric = isdigit(third[0]); // epoch is never negative
-    if (!first_numeric || !second_numeric || !third_numeric) {
-        return false;
-    }
-    f_out = atof(line);
-    c_out = atof(second);
-    epoch_out = strtoul(third, nullptr, 10);
-    return true;
 }
 
 /**
@@ -308,6 +221,17 @@ void update_display_states() {
     static char old_r2[6]   = {0};
     static char old_r3[6]   = {0};
     static int  old_comp_acty = -1;
+
+    if (redraw_all) {
+        memset(old_prog, 0, sizeof(old_prog));
+        memset(old_verb, 0, sizeof(old_verb));
+        memset(old_noun, 0, sizeof(old_noun));
+        memset(old_r1, 0, sizeof(old_r1));
+        memset(old_r2, 0, sizeof(old_r2));
+        memset(old_r3, 0, sizeof(old_r3));
+        old_comp_acty = -1;
+        redraw_all = false;
+    }
 
     // Component Updates
     if (prog[0] != old_prog[0]) { set_nextion_text("PROG1", prog[0]); old_prog[0] = prog[0]; }
@@ -368,50 +292,11 @@ void set_nextion_text(const char* component, char value) {
     send_nextion_cmd(buffer);
 }
 
-void clear_display() {
-    Serial.println("Clearing display...");
-
-    // 1. Annunciator Sequence
-    for (uint8_t i = 0; i < NUM_LEDS; i++) {
-        set_indicator(i, false);
-    }
-
-    // 2. Populate Static Nextion Fields
-    set_nextion_text("PROG1", ' ');
-    set_nextion_text("PROG2", ' ');
-    set_nextion_text("VERB1", ' ');
-    set_nextion_text("VERB2", ' ');
-    set_nextion_text("NOUN1", ' ');
-    set_nextion_text("NOUN2", ' ');
-    set_nextion_text("R1_1", ' ');
-    set_nextion_text("R2_1", ' ');
-    set_nextion_text("R3_1", ' ');
-
-    // 3. Populate Numeric Register Positions
-    char buffer[10];
-    for (uint8_t i = 2; i <= 6; i++) {
-        snprintf(buffer, sizeof(buffer), "R1_%d", i);
-        set_nextion_text(buffer, ' ');
-
-        snprintf(buffer, sizeof(buffer), "R2_%d", i);
-        set_nextion_text(buffer, ' ');
-
-        snprintf(buffer, sizeof(buffer), "R3_%d", i);
-        set_nextion_text(buffer, ' ');
-    }
-
-    // 4. COMP ACTY State
-    send_nextion_cmd("comp_acty.pic=2");
-}
-
 /**
  * @brief Executes full hardware diagnostic routine for LEDs and Display segments.
  */
 void execute_self_test() {
     Serial.println("Executing hardware self-test...");
-
-    Serial.print("DSKY Mode: ");
-    Serial.println(agc_mode ? "AGC" : "Custom"); 
 
     // 1. Annunciator Sequence
     for (uint8_t i = 0; i < NUM_LEDS; i++) {
@@ -449,84 +334,9 @@ void execute_self_test() {
     delay(300);
     send_nextion_cmd("comp_acty.pic=2");
 
+    // Put the last frame back, since the test overwrote it
+    redraw_all = true;
+    agc_payload_ready = have_frame;
+
     Serial.println("Self-test complete.");
-}
-
-// Formats value as a fixed-point integer string (no decimal point), zero-padded.
-// width includes the sign (if negative). out must be at least width+1 bytes.
-void formatPaddedString(float value, char* out, uint8_t width, uint8_t decimals) {
-    long scale = 1;
-    for (uint8_t i = 0; i < decimals; i++) scale *= 10;
-
-    bool negative = (value < 0);
-    long scaled = lround(fabs(value) * scale);  // e.g. 70.3 -> 703
-
-    char digits[12];
-    ltoa(scaled, digits, 10);
-
-    uint8_t digitsLen = strlen(digits);
-    uint8_t padWidth = width - (negative ? 1 : 0);
-    uint8_t zeros = (padWidth > digitsLen) ? (padWidth - digitsLen) : 0;
-
-    uint8_t pos = 0;
-    if (negative) out[pos++] = '-';
-    for (uint8_t i = 0; i < zeros; i++) out[pos++] = '0';
-    strcpy(out + pos, digits);
-}
-
-void flicker_comp_acty(){
-    send_nextion_cmd("comp_acty.pic=3"); // on
-    delay(random(50,300));
-    send_nextion_cmd("comp_acty.pic=2"); // off
-}
-
-void update_custom_display(float temp_f, float temp_c, uint32_t epoch_time){
-    // Convert floats to string, left padded-with zeros and decimal point removed
-    char temp_f_str[10];
-    char temp_c_str[10];
-    char month_str[10];
-    char day_str[10];
-    char hour_str[10];
-    char min_str[10];
-    String time_str;
-
-    int cur_month = month(epoch_time);
-    int cur_day = day(epoch_time);
-    int cur_hour = hour(epoch_time);
-    int cur_min = minute(epoch_time);
-    formatPaddedString(temp_f, temp_f_str, 6, 1);
-    formatPaddedString(temp_c, temp_c_str, 6, 1);
-    formatPaddedString(cur_month, month_str, 2, 0);
-    formatPaddedString(cur_day, day_str, 2, 0);
-    formatPaddedString(cur_hour, hour_str, 4, 0); // 4 because we want 00 in the far left 2 places in R3
-    formatPaddedString(cur_min, min_str, 2, 0);
-    time_str = String(hour_str) + String(min_str);
-
-    set_nextion_text("R1_1", temp_f >= 0.0 ? '+' : '-');
-    set_nextion_text("R2_1", temp_c >= 0.0 ? '+' : '-');
-    set_nextion_text("R3_1", ' ');
-    
-    send_nextion_cmd("vn_blink_true.val=0"); // TODO: do we need to remember the previous value?
-
-    set_nextion_text("PROG1", '8');
-    set_nextion_text("PROG2", '8');
-    set_nextion_text("VERB1", month_str[0]);
-    set_nextion_text("VERB2", month_str[1]);
-    set_nextion_text("NOUN1", day_str[0]);
-    set_nextion_text("NOUN2", day_str[1]);
-
-    char id_buffer[10];
-    for (uint8_t i = 1; i < 6; i++) { // start at 1 because we looked at index 0 to determine the sign
-        snprintf(id_buffer, sizeof(id_buffer), "R1_%d", i + 1);
-        set_nextion_text(id_buffer, temp_f_str[i]);
-        snprintf(id_buffer, sizeof(id_buffer), "R2_%d", i + 1);
-        set_nextion_text(id_buffer, temp_c_str[i]);
-        snprintf(id_buffer, sizeof(id_buffer), "R3_%d", i + 1);
-        set_nextion_text(id_buffer, time_str[i]);
-    }
-
-    // Flicker the COMP ACTY light occasionally
-    if ( random(100) > 95 ) {
-        flicker_comp_acty();
-    }
 }
